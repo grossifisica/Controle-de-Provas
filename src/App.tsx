@@ -1,0 +1,933 @@
+import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import * as XLSX from 'xlsx';
+import {CheckCircle2, HardDrive, Plus, Search} from 'lucide-react';
+import {ExamCalendar} from './components/ExamCalendar';
+import {ExamDetailModal, ExamFormValues} from './components/ExamDetailModal';
+import {ExamTableView} from './components/ExamTableView';
+import {RemindersView} from './components/RemindersView';
+import {FileSaveState, SpreadsheetImporter} from './components/SpreadsheetImporter';
+import {
+  DisciplinaCatalogEntry,
+  ExamRecord,
+  ExamStatus,
+  ExamTypeCatalogEntry,
+  PrintConfig,
+  STATUS_META,
+  STATUS_ORDER,
+} from './types/exam';
+import {
+  FileSystemFileHandleLike,
+  triggerBrowserDownload,
+  tryGetDroppedFileHandle,
+  tryOpenWithFileSystemPicker,
+  trySaveAsWithFileSystemPicker,
+  writeBufferToFileHandle,
+} from './utils/fileSystem';
+import {
+  clearWorkbookBuffer,
+  loadWorkbookBuffer,
+  loadWorkbookBufferSync,
+  saveWorkbookBuffer,
+} from './utils/workbookStorage';
+import {
+  buildSampleCatalog,
+  buildSampleExams,
+  buildWorkbookBytes,
+  DEFAULT_HEADERS,
+  DEFAULT_PRINT_CONFIG,
+  exportExamsToXls,
+  formatDatePtBr,
+  getTodayIso,
+  parseImprimirSheet,
+  parseProvasWorkbook,
+} from './utils/xlsParser';
+
+type ActiveView = 'calendar' | 'table' | 'reminders';
+
+const STORAGE_KEY = 'controle_provas_state_v1';
+
+interface StoredAppState {
+  fileName: string;
+  sheetName: string;
+  hasHeaderRow: boolean;
+  headerValues: string[];
+  exams: ExamRecord[];
+  disciplinasCatalog?: DisciplinaCatalogEntry[];
+  examTypesCatalog?: ExamTypeCatalogEntry[];
+  infoExamTypes?: string[];
+  printConfig?: PrintConfig;
+}
+
+function pickInitialMonthForExams(exams: ExamRecord[]): Date {
+  const dated = exams
+    .map((e) => e.dataProva)
+    .filter((d): d is string => Boolean(d))
+    .sort();
+
+  if (dated.length === 0) {
+    const now = new Date();
+    return new Date(now.getFullYear(), now.getMonth(), 1);
+  }
+
+  const today = getTodayIso();
+  const currentMonthPrefix = today.slice(0, 7);
+  if (dated.some((d) => d.startsWith(currentMonthPrefix))) {
+    const now = new Date();
+    return new Date(now.getFullYear(), now.getMonth(), 1);
+  }
+
+  const upcoming = dated.find((d) => d >= today) ?? dated[0];
+  const [y, m] = upcoming.split('-').map(Number);
+  return new Date(y, m - 1, 1);
+}
+
+function formatCurrentTime(): string {
+  return new Date().toLocaleTimeString('pt-BR', {
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+}
+
+export default function App() {
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const fileHandleRef = useRef<FileSystemFileHandleLike | null>(null);
+  const workbookRef = useRef<XLSX.WorkBook | null>(null);
+
+  const [activeView, setActiveView] = useState<ActiveView>('calendar');
+  const [exams, setExams] = useState<ExamRecord[]>([]);
+  const [disciplinasCatalog, setDisciplinasCatalog] = useState<DisciplinaCatalogEntry[]>([]);
+  const [examTypesCatalog, setExamTypesCatalog] = useState<ExamTypeCatalogEntry[]>([]);
+  const [printConfig, setPrintConfig] = useState<PrintConfig>(DEFAULT_PRINT_CONFIG);
+  const [fileName, setFileName] = useState<string | null>(null);
+  const [sheetName, setSheetName] = useState<string | null>(null);
+  const [hasHeaderRow, setHasHeaderRow] = useState(true);
+  const [headerValues, setHeaderValues] = useState<string[]>(DEFAULT_HEADERS);
+  const [warnings, setWarnings] = useState<string[]>([]);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [isLoading, setIsLoading] = useState(false);
+
+  const [hasWritableHandle, setHasWritableHandle] = useState(false);
+  const [saveState, setSaveState] = useState<FileSaveState>({status: 'idle'});
+
+  const [currentMonthDate, setCurrentMonthDate] = useState<Date>(() => {
+    const now = new Date();
+    return new Date(now.getFullYear(), now.getMonth(), 1);
+  });
+
+  const [selectedExamId, setSelectedExamId] = useState<string | null>(null);
+  const [createModalDateIso, setCreateModalDateIso] = useState<string | null>(null);
+  const [isCreateModalOpen, setIsCreateModalOpen] = useState(false);
+
+  const [searchQuery, setSearchQuery] = useState('');
+  const [serieFilter, setSerieFilter] = useState<string>('ALL');
+  const [statusFilter, setStatusFilter] = useState<ExamStatus | 'ALL'>('ALL');
+
+  const [reminderSentToast, setReminderSentToast] = useState<string | null>(null);
+
+  useEffect(() => {
+    try {
+      const raw = window.localStorage.getItem(STORAGE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as StoredAppState;
+      if (parsed && Array.isArray(parsed.exams) && parsed.fileName) {
+        const normalizedExams = parsed.exams.map((item) => {
+          const legacy = item as ExamRecord & {emailProfessor?: string};
+          return {
+            ...item,
+            celularProfessor:
+              legacy.celularProfessor ??
+              (legacy.emailProfessor && !legacy.emailProfessor.includes('@')
+                ? legacy.emailProfessor
+                : ''),
+            lembreteEnviado: Boolean(item.lembreteEnviado),
+          };
+        });
+        setExams(normalizedExams);
+        setDisciplinasCatalog(
+          Array.isArray(parsed.disciplinasCatalog)
+            ? parsed.disciplinasCatalog.map((d) => {
+                const legacy = d as DisciplinaCatalogEntry & {email?: string};
+                return {
+                  ...d,
+                  celular:
+                    legacy.celular ??
+                    (legacy.email && !legacy.email.includes('@') ? legacy.email : undefined),
+                };
+              })
+            : []
+        );
+        if (Array.isArray(parsed.examTypesCatalog)) {
+          setExamTypesCatalog(parsed.examTypesCatalog);
+        } else if (Array.isArray(parsed.infoExamTypes)) {
+          setExamTypesCatalog(
+            parsed.infoExamTypes.map((tipo) => ({tipo, sigla: ''}))
+          );
+        } else {
+          setExamTypesCatalog([]);
+        }
+        if (parsed.printConfig) {
+          setPrintConfig({
+            colegio: parsed.printConfig.colegio ?? '',
+            trimestre: parsed.printConfig.trimestre ?? '',
+            observacao: parsed.printConfig.observacao ?? '',
+          });
+        }
+        setFileName(parsed.fileName);
+        setSheetName(parsed.sheetName || 'provas');
+        setHasHeaderRow(parsed.hasHeaderRow ?? true);
+        setHeaderValues(
+          Array.isArray(parsed.headerValues) && parsed.headerValues.length >= 8
+            ? DEFAULT_HEADERS.map((def, i) => parsed.headerValues?.[i] || def)
+            : DEFAULT_HEADERS
+        );
+        setCurrentMonthDate(pickInitialMonthForExams(normalizedExams));
+
+        const syncBuf = loadWorkbookBufferSync();
+        if (syncBuf) {
+          const wb = XLSX.read(syncBuf, {type: 'array', cellDates: false});
+          workbookRef.current = wb;
+          const hasStoredPrint = Boolean(
+            parsed.printConfig &&
+              (parsed.printConfig.colegio ||
+                parsed.printConfig.trimestre ||
+                parsed.printConfig.observacao)
+          );
+          if (!hasStoredPrint) {
+            setPrintConfig(parseImprimirSheet(wb));
+          }
+        } else {
+          void loadWorkbookBuffer().then((asyncBuf) => {
+            if (asyncBuf && !workbookRef.current) {
+              try {
+                const wb = XLSX.read(asyncBuf, {type: 'array', cellDates: false});
+                workbookRef.current = wb;
+                const hasStoredPrint = Boolean(
+                  parsed.printConfig &&
+                    (parsed.printConfig.colegio ||
+                      parsed.printConfig.trimestre ||
+                      parsed.printConfig.observacao)
+                );
+                if (!hasStoredPrint) {
+                  setPrintConfig(parseImprimirSheet(wb));
+                }
+              } catch {
+                // Ignore corrupted cached workbook
+              }
+            }
+          });
+        }
+      }
+    } catch {
+      // Ignore invalid stored state
+    }
+  }, []);
+
+  const persistBrowserState = useCallback(
+    (
+      nextExams: ExamRecord[],
+      meta: {
+        fileName: string;
+        sheetName: string;
+        hasHeaderRow: boolean;
+        headerValues: string[];
+        disciplinasCatalog?: DisciplinaCatalogEntry[];
+        examTypesCatalog?: ExamTypeCatalogEntry[];
+        printConfig?: PrintConfig;
+      }
+    ) => {
+      try {
+        const payload: StoredAppState = {
+          fileName: meta.fileName,
+          sheetName: meta.sheetName,
+          hasHeaderRow: meta.hasHeaderRow,
+          headerValues: meta.headerValues,
+          exams: nextExams,
+          disciplinasCatalog: meta.disciplinasCatalog ?? disciplinasCatalog,
+          examTypesCatalog: meta.examTypesCatalog ?? examTypesCatalog,
+          printConfig: meta.printConfig ?? printConfig,
+        };
+        window.localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
+      } catch {
+        // Ignore quota errors
+      }
+    },
+    [disciplinasCatalog, examTypesCatalog, printConfig]
+  );
+
+  const loadParsedFile = useCallback(
+    async (file: File, handle: FileSystemFileHandleLike | null) => {
+      setIsLoading(true);
+      setErrorMessage(null);
+      setWarnings([]);
+
+      try {
+        const buffer = await file.arrayBuffer();
+        const result = parseProvasWorkbook(buffer, file.name);
+        workbookRef.current = result.workbook;
+        void saveWorkbookBuffer(buffer);
+        fileHandleRef.current = handle;
+        setHasWritableHandle(Boolean(handle));
+        setSaveState({status: 'idle'});
+
+        setExams(result.exams);
+        setDisciplinasCatalog(result.disciplinasCatalog);
+        setExamTypesCatalog(result.examTypesCatalog);
+        setPrintConfig(result.printConfig);
+        setFileName(result.fileName);
+        setSheetName(result.sheetName);
+        setHasHeaderRow(result.hasHeaderRow);
+        setHeaderValues(result.headerValues);
+        setWarnings(result.warnings);
+        setSearchQuery('');
+        setSerieFilter('ALL');
+        setStatusFilter('ALL');
+        setSelectedExamId(null);
+        setIsCreateModalOpen(false);
+        setCurrentMonthDate(pickInitialMonthForExams(result.exams));
+
+        persistBrowserState(result.exams, {
+          fileName: result.fileName,
+          sheetName: result.sheetName,
+          hasHeaderRow: result.hasHeaderRow,
+          headerValues: result.headerValues,
+          disciplinasCatalog: result.disciplinasCatalog,
+          examTypesCatalog: result.examTypesCatalog,
+          printConfig: result.printConfig,
+        });
+      } catch (err) {
+        const message =
+          err instanceof Error
+            ? err.message
+            : 'Erro desconhecido ao processar a planilha selecionada.';
+        setErrorMessage(message);
+      } finally {
+        setIsLoading(false);
+      }
+    },
+    [persistBrowserState]
+  );
+
+  const handleOpenFileClick = async () => {
+    const outcome = await tryOpenWithFileSystemPicker();
+    if (outcome.status === 'picked') {
+      await loadParsedFile(outcome.file, outcome.handle);
+      return;
+    }
+    if (outcome.status === 'fallback') {
+      fileInputRef.current?.click();
+    }
+  };
+
+  const handleFileInputSelected = async (file: File) => {
+    await loadParsedFile(file, null);
+  };
+
+  const handleFileDropped = async (file: File, dataTransfer: DataTransfer) => {
+    const droppedHandle = await tryGetDroppedFileHandle(dataTransfer);
+    if (droppedHandle) {
+      try {
+        if (typeof droppedHandle.requestPermission === 'function') {
+          await droppedHandle.requestPermission({mode: 'readwrite'});
+        }
+        const handleFile = await droppedHandle.getFile();
+        await loadParsedFile(handleFile, droppedHandle);
+        return;
+      } catch {
+        // Fallback to normal File read below
+      }
+    }
+    await loadParsedFile(file, null);
+  };
+
+  const autoSaveToFile = useCallback(
+    async (
+      nextExams: ExamRecord[],
+      overrideMeta?: {
+        fileName?: string;
+        sheetName?: string;
+        hasHeaderRow?: boolean;
+        headerValues?: string[];
+      }
+    ) => {
+      const targetFileName = overrideMeta?.fileName ?? fileName ?? 'controle_provas.xls';
+      const targetSheetName = overrideMeta?.sheetName ?? sheetName ?? 'provas';
+      const targetHasHeader = overrideMeta?.hasHeaderRow ?? hasHeaderRow;
+      const targetHeaders = overrideMeta?.headerValues ?? headerValues;
+
+      persistBrowserState(nextExams, {
+        fileName: targetFileName,
+        sheetName: targetSheetName,
+        hasHeaderRow: targetHasHeader,
+        headerValues: targetHeaders,
+      });
+
+      const handle = fileHandleRef.current;
+      if (!handle) {
+        setSaveState({
+          status: 'readonly_fallback',
+          reason:
+            'Alterado na tela. Clique em "Salvar alterações" para gravar no disco ou em "Baixar .xls".',
+        });
+        return;
+      }
+
+      setSaveState({status: 'saving'});
+      try {
+        const bytes = buildWorkbookBytes(nextExams, {
+          fileName: targetFileName,
+          originalWorkbook: workbookRef.current,
+          sheetName: targetSheetName,
+          hasHeaderRow: targetHasHeader,
+          headerValues: targetHeaders,
+          disciplinasCatalog,
+          examTypesCatalog,
+        });
+        const ok = await writeBufferToFileHandle(handle, bytes);
+        if (ok) {
+          setSaveState({status: 'saved', savedAt: formatCurrentTime()});
+        } else {
+          setHasWritableHandle(false);
+          fileHandleRef.current = null;
+          setSaveState({
+            status: 'readonly_fallback',
+            reason: 'Permissão de gravação negada. Use "Salvar alterações" ou "Baixar .xls".',
+          });
+        }
+      } catch (err) {
+        const msg =
+          err instanceof Error ? err.message : 'Falha ao gravar no arquivo local.';
+        setSaveState({status: 'error', message: msg});
+      }
+    },
+    [
+      fileName,
+      sheetName,
+      hasHeaderRow,
+      headerValues,
+      disciplinasCatalog,
+      examTypesCatalog,
+      persistBrowserState,
+    ]
+  );
+
+  const handleLinkSaveFile = async () => {
+    const suggested = fileName ?? 'controle_provas.xls';
+    const bytes = buildWorkbookBytes(exams, {
+      fileName: suggested,
+      originalWorkbook: workbookRef.current,
+      sheetName: sheetName ?? 'provas',
+      hasHeaderRow,
+      headerValues,
+      disciplinasCatalog,
+      examTypesCatalog,
+    });
+
+    try {
+      const handle = await trySaveAsWithFileSystemPicker(suggested, bytes);
+      if (handle) {
+        fileHandleRef.current = handle;
+        setHasWritableHandle(true);
+        setFileName(handle.name);
+        setSaveState({status: 'saved', savedAt: formatCurrentTime()});
+        return;
+      }
+      triggerBrowserDownload(bytes, suggested);
+      setSaveState({
+        status: 'readonly_fallback',
+        reason:
+          'Este ambiente não permite sobrescrever arquivos diretamente; uma cópia atualizada foi baixada.',
+      });
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        return;
+      }
+      triggerBrowserDownload(bytes, suggested);
+    }
+  };
+
+  const handleHeaderSaveClick = async () => {
+    if (fileHandleRef.current) {
+      await autoSaveToFile(exams);
+      return;
+    }
+    await handleLinkSaveFile();
+  };
+
+  const handleLoadSample = () => {
+    const sample = buildSampleExams(new Date());
+    const catalog = buildSampleCatalog();
+    workbookRef.current = null;
+    void clearWorkbookBuffer();
+    fileHandleRef.current = null;
+    setHasWritableHandle(false);
+    setSaveState({status: 'idle'});
+    setExams(sample);
+    setDisciplinasCatalog(catalog.disciplinasCatalog);
+    setExamTypesCatalog(catalog.examTypesCatalog);
+    setPrintConfig(DEFAULT_PRINT_CONFIG);
+    setFileName('exemplo_provas.xls');
+    setSheetName('provas');
+    setHasHeaderRow(true);
+    setHeaderValues(DEFAULT_HEADERS);
+    setWarnings([]);
+    setErrorMessage(null);
+    setSearchQuery('');
+    setSerieFilter('ALL');
+    setStatusFilter('ALL');
+    setSelectedExamId(null);
+    setIsCreateModalOpen(false);
+    setCurrentMonthDate(pickInitialMonthForExams(sample));
+    persistBrowserState(sample, {
+      fileName: 'exemplo_provas.xls',
+      sheetName: 'provas',
+      hasHeaderRow: true,
+      headerValues: DEFAULT_HEADERS,
+      disciplinasCatalog: catalog.disciplinasCatalog,
+      examTypesCatalog: catalog.examTypesCatalog,
+      printConfig: DEFAULT_PRINT_CONFIG,
+    });
+  };
+
+  const handleClearSpreadsheet = () => {
+    workbookRef.current = null;
+    void clearWorkbookBuffer();
+    fileHandleRef.current = null;
+    setHasWritableHandle(false);
+    setSaveState({status: 'idle'});
+    setExams([]);
+    setDisciplinasCatalog([]);
+    setExamTypesCatalog([]);
+    setPrintConfig(DEFAULT_PRINT_CONFIG);
+    setFileName(null);
+    setSheetName(null);
+    setHasHeaderRow(true);
+    setHeaderValues(DEFAULT_HEADERS);
+    setWarnings([]);
+    setErrorMessage(null);
+    setSelectedExamId(null);
+    setIsCreateModalOpen(false);
+    setSearchQuery('');
+    setSerieFilter('ALL');
+    setStatusFilter('ALL');
+    try {
+      window.localStorage.removeItem(STORAGE_KEY);
+    } catch {
+      // Ignore
+    }
+  };
+
+  const handleSaveExam = async (values: ExamFormValues, existingExamId?: string) => {
+    let nextExams: ExamRecord[];
+    let nextFileName = fileName;
+    let nextSheetName = sheetName;
+
+    if (existingExamId) {
+      nextExams = exams.map((item) =>
+        item.id === existingExamId
+          ? {
+              ...item,
+              serie: values.serie,
+              tipoProva: values.tipoProva,
+              dataProva: values.dataProva,
+              dataProvaRaw: formatDatePtBr(values.dataProva, ''),
+              dataLembrete: values.dataLembrete,
+              dataLembreteRaw: formatDatePtBr(values.dataLembrete, ''),
+              disciplina: values.disciplina,
+              professor: values.professor,
+              celularProfessor: values.celularProfessor,
+              situacao: values.situacao,
+              situacaoRaw: values.situacao,
+              lembreteEnviado: values.lembreteEnviado,
+            }
+          : item
+      );
+    } else {
+      const nextRowNumber =
+        exams.length > 0
+          ? Math.max(...exams.map((e) => e.rowNumber)) + 1
+          : hasHeaderRow
+            ? 2
+            : 1;
+      const newRecord: ExamRecord = {
+        id: `exam-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        rowNumber: nextRowNumber,
+        serie: values.serie,
+        tipoProva: values.tipoProva,
+        dataProva: values.dataProva,
+        dataProvaRaw: formatDatePtBr(values.dataProva, ''),
+        dataLembrete: values.dataLembrete,
+        dataLembreteRaw: formatDatePtBr(values.dataLembrete, ''),
+        disciplina: values.disciplina,
+        professor: values.professor,
+        celularProfessor: values.celularProfessor,
+        situacao: values.situacao,
+        situacaoRaw: values.situacao,
+        lembreteEnviado: values.lembreteEnviado,
+      };
+      nextExams = [...exams, newRecord];
+
+      if (!nextFileName) {
+        nextFileName = 'controle_provas.xls';
+        nextSheetName = 'provas';
+        setFileName(nextFileName);
+        setSheetName(nextSheetName);
+        setHasHeaderRow(true);
+        setHeaderValues(DEFAULT_HEADERS);
+      }
+    }
+
+    setExams(nextExams);
+    await autoSaveToFile(nextExams, {
+      fileName: nextFileName ?? undefined,
+      sheetName: nextSheetName ?? undefined,
+    });
+  };
+
+  const handleMarkReminderSent = useCallback(
+    async (examId: string, recipientLabel?: string) => {
+      const nextExams = exams.map((item) =>
+        item.id === examId ? {...item, lembreteEnviado: true} : item
+      );
+      setExams(nextExams);
+      await autoSaveToFile(nextExams);
+
+      if (recipientLabel) {
+        const toastMsg = `Lembrete aberto no WhatsApp para ${recipientLabel} e marcado como enviado.`;
+        setReminderSentToast(toastMsg);
+        window.setTimeout(() => {
+          setReminderSentToast((prev) => (prev === toastMsg ? null : prev));
+        }, 5000);
+      }
+    },
+    [exams, autoSaveToFile]
+  );
+
+  const handleExportXls = () => {
+    if (exams.length === 0) return;
+    exportExamsToXls(
+      exams,
+      fileName ?? undefined,
+      workbookRef.current,
+      sheetName ?? 'provas',
+      hasHeaderRow,
+      headerValues,
+      disciplinasCatalog,
+      examTypesCatalog
+    );
+  };
+
+  const knownProfessorPhones = useMemo(() => {
+    const map: Record<string, string> = {};
+    for (const exam of exams) {
+      if (exam.professor && exam.celularProfessor) {
+        map[exam.professor.trim().toLowerCase()] = exam.celularProfessor.trim();
+      }
+    }
+    for (const entry of disciplinasCatalog) {
+      if (entry.professor && entry.celular) {
+        map[entry.professor.trim().toLowerCase()] = entry.celular.trim();
+      }
+    }
+    return map;
+  }, [exams, disciplinasCatalog]);
+
+  const uniqueSeries = useMemo(() => {
+    return Array.from(new Set(exams.map((e) => e.serie))).sort((a, b) =>
+      a.localeCompare(b, 'pt-BR')
+    );
+  }, [exams]);
+
+  const statusCounts = useMemo(() => {
+    const counts: Record<ExamStatus, number> = {A: 0, R: 0, I: 0, F: 0};
+    for (const exam of exams) {
+      counts[exam.situacao] += 1;
+    }
+    return counts;
+  }, [exams]);
+
+  const filteredExams = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return exams.filter((exam) => {
+      if (statusFilter !== 'ALL' && exam.situacao !== statusFilter) {
+        return false;
+      }
+      if (serieFilter !== 'ALL' && exam.serie !== serieFilter) {
+        return false;
+      }
+      if (q) {
+        const haystack =
+          `${exam.serie} ${exam.tipoProva} ${exam.disciplina} ${exam.professor} ${exam.celularProfessor}`.toLowerCase();
+        if (!haystack.includes(q)) {
+          return false;
+        }
+      }
+      return true;
+    });
+  }, [exams, statusFilter, serieFilter, searchQuery]);
+
+  const selectedExam = useMemo(
+    () => exams.find((e) => e.id === selectedExamId) ?? null,
+    [exams, selectedExamId]
+  );
+
+  const openCreateModal = (dateIso?: string) => {
+    setSelectedExamId(null);
+    setCreateModalDateIso(dateIso ?? getTodayIso());
+    setIsCreateModalOpen(true);
+  };
+
+  return (
+    <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
+      {/* Top Bar: 3-zone contract separated by gap-8 */}
+      <header className="bg-white border-b border-slate-200 sticky top-0 z-30">
+        <div className="max-w-[1440px] mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-8">
+          {/* Zone 1: Brand Title & Subtitle */}
+          <div className="flex flex-col justify-center shrink-0 leading-tight">
+            <h1 className="text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap">
+              Controle de Provas
+            </h1>
+            <p className="text-xs font-medium text-slate-500 whitespace-nowrap">
+              Criado por Prof. Grossi - Física
+            </p>
+          </div>
+
+          {/* Zone 2: Clean single-line navigation links */}
+          <nav aria-label="Navegação principal" className="flex items-center gap-6 overflow-x-auto">
+            <button
+              type="button"
+              onClick={() => setActiveView('calendar')}
+              className={`text-sm font-medium py-1 transition-colors cursor-pointer whitespace-nowrap shrink-0 border-b-2 ${
+                activeView === 'calendar'
+                  ? 'text-slate-900 border-blue-700'
+                  : 'text-slate-600 border-transparent hover:text-slate-900'
+              }`}
+            >
+              Calendário
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveView('table')}
+              className={`text-sm font-medium py-1 transition-colors cursor-pointer whitespace-nowrap shrink-0 border-b-2 ${
+                activeView === 'table'
+                  ? 'text-slate-900 border-blue-700'
+                  : 'text-slate-600 border-transparent hover:text-slate-900'
+              }`}
+            >
+              Tabela de Provas
+            </button>
+            <button
+              type="button"
+              onClick={() => setActiveView('reminders')}
+              className={`text-sm font-medium py-1 transition-colors cursor-pointer whitespace-nowrap shrink-0 border-b-2 ${
+                activeView === 'reminders'
+                  ? 'text-slate-900 border-blue-700'
+                  : 'text-slate-600 border-transparent hover:text-slate-900'
+              }`}
+            >
+              Lembretes
+            </button>
+          </nav>
+          {/* Zone 3: Primary Action - Salvar alterações */}
+          <div className="flex items-center gap-3 shrink-0">
+            <button
+              type="button"
+              disabled={exams.length === 0 && !fileName}
+              onClick={handleHeaderSaveClick}
+              className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap shrink-0"
+            >
+              <HardDrive className="w-3.5 h-3.5" aria-hidden="true" />
+              Salvar alterações
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* Main Workspace */}
+      <main className="flex-1 max-w-[1440px] w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-5">
+        {reminderSentToast && (
+          <div
+            role="status"
+            className="flex items-center gap-2.5 rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-xs font-medium text-emerald-900"
+          >
+            <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" aria-hidden="true" />
+            <span>{reminderSentToast}</span>
+          </div>
+        )}
+        {/* 1. Active View (Calendário / Tabela / Lembretes) */}
+        {activeView === 'calendar' && (
+          <div className="space-y-3">
+            <div className="flex items-center justify-end">
+              <button
+                type="button"
+                onClick={() => openCreateModal()}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                Nova prova
+              </button>
+            </div>
+
+            <ExamCalendar
+              exams={filteredExams}
+              examTypesCatalog={examTypesCatalog}
+              printConfig={
+                workbookRef.current ? parseImprimirSheet(workbookRef.current) : printConfig
+              }
+              getLatestPrintConfig={() =>
+                workbookRef.current ? parseImprimirSheet(workbookRef.current) : printConfig
+              }
+              currentMonthDate={currentMonthDate}
+              onChangeMonth={setCurrentMonthDate}
+              onSelectExam={(exam) => {
+                setIsCreateModalOpen(false);
+                setSelectedExamId(exam.id);
+              }}
+              onCreateExamOnDate={(dateIso) => openCreateModal(dateIso)}
+              hasLoadedFile={fileName !== null}
+              onOpenFileClick={handleOpenFileClick}
+            />
+          </div>
+        )}
+
+        {activeView === 'table' && (
+          <ExamTableView
+            exams={filteredExams}
+            onSelectExam={(exam) => {
+              setIsCreateModalOpen(false);
+              setSelectedExamId(exam.id);
+            }}
+            onOpenFileClick={handleOpenFileClick}
+          />
+        )}
+
+        {activeView === 'reminders' && (
+          <RemindersView
+            exams={filteredExams.filter(
+              (exam) => exam.situacao === 'A' && !exam.lembreteEnviado
+            )}
+            hasAnyExams={exams.length > 0}
+            onSelectExam={(exam) => {
+              setIsCreateModalOpen(false);
+              setSelectedExamId(exam.id);
+            }}
+            onMarkReminderSent={handleMarkReminderSent}
+            onOpenFileClick={handleOpenFileClick}
+          />
+        )}
+
+        {/* 2. Filters & Status Summary Toolbar (Setor buscar) */}
+        {exams.length > 0 && (
+          <section
+            aria-label="Filtros e resumo de situação"
+            className="bg-white border border-slate-200 rounded-xl px-5 py-3.5 flex flex-col xl:flex-row xl:items-center xl:justify-between gap-4"
+          >
+            <div className="flex flex-col sm:flex-row sm:items-center gap-3 flex-1">
+              <div className="relative flex-1 max-w-sm">
+                <Search
+                  className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none"
+                  aria-hidden="true"
+                />
+                <input
+                  type="search"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="Buscar disciplina, série, professor..."
+                  aria-label="Buscar provas"
+                  className="w-full pl-9 pr-3 py-1.5 text-sm bg-slate-50 border border-slate-200 rounded-lg text-slate-900 placeholder:text-slate-400 focus:bg-white focus:outline-none focus:border-blue-600"
+                />
+              </div>
+
+              <select
+                value={serieFilter}
+                onChange={(e) => setSerieFilter(e.target.value)}
+                aria-label="Filtrar por série"
+                className="px-3 py-1.5 text-sm bg-slate-50 border border-slate-200 rounded-lg text-slate-800 focus:bg-white focus:outline-none focus:border-blue-600 cursor-pointer"
+              >
+                <option value="ALL">Todas as séries</option>
+                {uniqueSeries.map((serie) => (
+                  <option key={serie} value={serie}>
+                    {serie}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            {/* Segmented Status Filter */}
+            <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg overflow-x-auto">
+              <button
+                type="button"
+                onClick={() => setStatusFilter('ALL')}
+                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0 tabular-nums ${
+                  statusFilter === 'ALL'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Todas ({exams.length})
+              </button>
+              {STATUS_ORDER.map((code) => {
+                const meta = STATUS_META[code];
+                const isActive = statusFilter === code;
+                return (
+                  <button
+                    key={code}
+                    type="button"
+                    onClick={() => setStatusFilter(code)}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0 tabular-nums ${
+                      isActive
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    <span
+                      className={`w-2 h-2 rounded-sm ${meta.swatchClass}`}
+                      aria-hidden="true"
+                    />
+                    <span>{meta.label}</span>
+                    <span>({statusCounts[code]})</span>
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+        )}
+
+        {/* 3. Sector for opening & auto-saving local .xls spreadsheet */}
+        <SpreadsheetImporter
+          fileName={fileName}
+          sheetName={sheetName}
+          totalExams={exams.length}
+          warnings={warnings}
+          errorMessage={errorMessage}
+          isLoading={isLoading}
+          hasWritableHandle={hasWritableHandle}
+          saveState={saveState}
+          onOpenFileClick={handleOpenFileClick}
+          onFileInputSelected={handleFileInputSelected}
+          onFileDropped={handleFileDropped}
+          onLoadSample={handleLoadSample}
+          onExportXls={handleExportXls}
+          onClearSpreadsheet={handleClearSpreadsheet}
+          fileInputRef={fileInputRef}
+        />
+      </main>
+
+      {/* Exam Details / Edit / Create Modal */}
+      <ExamDetailModal
+        exam={isCreateModalOpen ? null : selectedExam}
+        isCreateMode={isCreateModalOpen}
+        initialDateIso={createModalDateIso}
+        disciplinasCatalog={disciplinasCatalog}
+        examTypesCatalog={examTypesCatalog}
+        knownProfessorPhones={knownProfessorPhones}
+        onClose={() => {
+          setSelectedExamId(null);
+          setIsCreateModalOpen(false);
+        }}
+        onSaveExam={handleSaveExam}
+        onMarkReminderSent={handleMarkReminderSent}
+      />
+    </div>
+  );
+}

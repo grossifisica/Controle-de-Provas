@@ -1,0 +1,6 @@
+{
+  "name": "Controle de Provas",
+  "description": "Aplicativo para controle de provas escolares com importação de planilha local (.xls) e calendário interativo.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
