@@ -972,7 +972,7 @@ export function buildReminderMessageText(params: {
   const disc = params.disciplina.trim() || 'Disciplina';
   const dataFormatted = formatDatePtBr(params.dataProva, params.dataProvaRaw ?? '');
 
-  return `Olá ${nomeProfessor} estamos lembrando que sua ${tipo} de ${disc} será no dia ${dataFormatted}.`;
+  return `Olá, ${nomeProfessor} estamos lembrando que sua ${tipo} de ${disc} será no dia ${dataFormatted}.`;
 }
 
 export function buildReminderWhatsAppHref(params: {
