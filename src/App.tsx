@@ -1,6 +1,6 @@
 import React, {useCallback, useEffect, useMemo, useRef, useState} from 'react';
 import * as XLSX from 'xlsx';
-import {CheckCircle2, HardDrive, Plus, Search} from 'lucide-react';
+import {CheckCircle2, ExternalLink, HardDrive, Plus, Search, ShieldAlert} from 'lucide-react';
 import {ExamCalendar} from './components/ExamCalendar';
 import {ExamDetailModal, ExamFormValues} from './components/ExamDetailModal';
 import {ExamTableView} from './components/ExamTableView';
@@ -17,6 +17,7 @@ import {
 } from './types/exam';
 import {
   FileSystemFileHandleLike,
+  requestFileHandlePermission,
   triggerBrowserDownload,
   tryGetDroppedFileHandle,
   tryOpenWithFileSystemPicker,
@@ -25,8 +26,10 @@ import {
 } from './utils/fileSystem';
 import {
   clearWorkbookBuffer,
+  loadFileHandle,
   loadWorkbookBuffer,
   loadWorkbookBufferSync,
+  saveFileHandle,
   saveWorkbookBuffer,
 } from './utils/workbookStorage';
 import {
@@ -93,6 +96,7 @@ export default function App() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const fileHandleRef = useRef<FileSystemFileHandleLike | null>(null);
   const workbookRef = useRef<XLSX.WorkBook | null>(null);
+  const iframeBlockedRef = useRef<boolean>(false);
 
   const [activeView, setActiveView] = useState<ActiveView>('calendar');
   const [exams, setExams] = useState<ExamRecord[]>([]);
@@ -217,6 +221,30 @@ export default function App() {
             }
           });
         }
+
+        void loadFileHandle().then(async (restoredHandle) => {
+          if (restoredHandle && !fileHandleRef.current) {
+            fileHandleRef.current = restoredHandle;
+            let perm: 'granted' | 'denied' | 'prompt' = 'prompt';
+            try {
+              if (typeof restoredHandle.queryPermission === 'function') {
+                perm = await restoredHandle.queryPermission({mode: 'readwrite'});
+              }
+            } catch {
+              perm = 'prompt';
+            }
+            if (perm === 'granted') {
+              setHasWritableHandle(true);
+            } else {
+              setHasWritableHandle(false);
+              setSaveState({
+                status: 'permission_needed',
+                reason:
+                  'O navegador exige sua autorização para continuar gravando alterações diretamente no arquivo .xls.',
+              });
+            }
+          }
+        });
       }
     } catch {
       // Ignore invalid stored state
@@ -256,7 +284,11 @@ export default function App() {
   );
 
   const loadParsedFile = useCallback(
-    async (file: File, handle: FileSystemFileHandleLike | null) => {
+    async (
+      file: File,
+      handle: FileSystemFileHandleLike | null,
+      options?: {blockedByIframe?: boolean}
+    ) => {
       setIsLoading(true);
       setErrorMessage(null);
       setWarnings([]);
@@ -267,8 +299,32 @@ export default function App() {
         workbookRef.current = result.workbook;
         void saveWorkbookBuffer(buffer);
         fileHandleRef.current = handle;
-        setHasWritableHandle(Boolean(handle));
-        setSaveState({status: 'idle'});
+        void saveFileHandle(handle);
+
+        let writable = false;
+        if (handle) {
+          const perm = await requestFileHandlePermission(handle);
+          writable = perm === 'granted';
+        }
+        setHasWritableHandle(writable);
+        if (writable) {
+          iframeBlockedRef.current = false;
+          setSaveState({status: 'idle'});
+        } else {
+          const blocked = Boolean(options?.blockedByIframe);
+          if (blocked) {
+            iframeBlockedRef.current = true;
+          }
+          setSaveState({
+            status: 'permission_needed',
+            reason: blocked
+              ? 'O navegador bloqueou o acesso direto ao arquivo dentro desta janela incorporada. Abra em uma nova aba ou clique em "Permitir acesso ao arquivo".'
+              : handle
+                ? 'O navegador ainda não concedeu acesso de gravação direta ao arquivo. Clique em "Permitir acesso ao arquivo" para autorizar.'
+                : 'Arquivo aberto sem permissão de gravação direta. Clique em "Permitir acesso ao arquivo" para autorizar a gravação automática no .xls.',
+            blockedByIframe: blocked,
+          });
+        }
 
         setExams(result.exams);
         setDisciplinasCatalog(result.disciplinasCatalog);
@@ -311,25 +367,25 @@ export default function App() {
   const handleOpenFileClick = async () => {
     const outcome = await tryOpenWithFileSystemPicker();
     if (outcome.status === 'picked') {
+      iframeBlockedRef.current = false;
       await loadParsedFile(outcome.file, outcome.handle);
       return;
     }
     if (outcome.status === 'fallback') {
+      iframeBlockedRef.current = Boolean(outcome.blockedByIframe);
       fileInputRef.current?.click();
     }
   };
 
   const handleFileInputSelected = async (file: File) => {
-    await loadParsedFile(file, null);
+    await loadParsedFile(file, null, {blockedByIframe: iframeBlockedRef.current});
   };
 
   const handleFileDropped = async (file: File, dataTransfer: DataTransfer) => {
     const droppedHandle = await tryGetDroppedFileHandle(dataTransfer);
     if (droppedHandle) {
       try {
-        if (typeof droppedHandle.requestPermission === 'function') {
-          await droppedHandle.requestPermission({mode: 'readwrite'});
-        }
+        await requestFileHandlePermission(droppedHandle);
         const handleFile = await droppedHandle.getFile();
         await loadParsedFile(handleFile, droppedHandle);
         return;
@@ -337,7 +393,7 @@ export default function App() {
         // Fallback to normal File read below
       }
     }
-    await loadParsedFile(file, null);
+    await loadParsedFile(file, null, {blockedByIframe: iframeBlockedRef.current});
   };
 
   const autoSaveToFile = useCallback(
@@ -362,42 +418,71 @@ export default function App() {
         headerValues: targetHeaders,
       });
 
+      const bytes = buildWorkbookBytes(nextExams, {
+        fileName: targetFileName,
+        originalWorkbook: workbookRef.current,
+        sheetName: targetSheetName,
+        hasHeaderRow: targetHasHeader,
+        headerValues: targetHeaders,
+        disciplinasCatalog,
+        examTypesCatalog,
+      });
+
+      const cachedCopy = new Uint8Array(bytes).buffer;
+      workbookRef.current = XLSX.read(bytes, {type: 'array', cellDates: false});
+      void saveWorkbookBuffer(cachedCopy);
+
       const handle = fileHandleRef.current;
       if (!handle) {
+        triggerBrowserDownload(bytes, targetFileName);
+        setHasWritableHandle(false);
         setSaveState({
-          status: 'readonly_fallback',
+          status: 'permission_needed',
           reason:
-            'Alterado na tela. Clique em "Salvar alterações" para gravar no disco ou em "Baixar .xls".',
+            'Cópia atualizada baixada automaticamente porque o navegador ainda não tem acesso direto ao arquivo .xls. Clique em "Permitir acesso ao arquivo" para gravar direto nele.',
+          blockedByIframe: iframeBlockedRef.current,
         });
         return;
       }
 
       setSaveState({status: 'saving'});
       try {
-        const bytes = buildWorkbookBytes(nextExams, {
-          fileName: targetFileName,
-          originalWorkbook: workbookRef.current,
-          sheetName: targetSheetName,
-          hasHeaderRow: targetHasHeader,
-          headerValues: targetHeaders,
-          disciplinasCatalog,
-          examTypesCatalog,
-        });
         const ok = await writeBufferToFileHandle(handle, bytes);
         if (ok) {
+          setHasWritableHandle(true);
+          iframeBlockedRef.current = false;
           setSaveState({status: 'saved', savedAt: formatCurrentTime()});
         } else {
           setHasWritableHandle(false);
-          fileHandleRef.current = null;
+          triggerBrowserDownload(bytes, targetFileName);
           setSaveState({
-            status: 'readonly_fallback',
-            reason: 'Permissão de gravação negada. Use "Salvar alterações" ou "Baixar .xls".',
+            status: 'permission_needed',
+            reason:
+              'Permissão pendente ou negada pelo navegador para gravar direto no .xls. Uma cópia atualizada foi baixada; clique em "Permitir acesso ao arquivo" para autorizar.',
+            blockedByIframe: iframeBlockedRef.current,
           });
         }
       } catch (err) {
-        const msg =
-          err instanceof Error ? err.message : 'Falha ao gravar no arquivo local.';
-        setSaveState({status: 'error', message: msg});
+        setHasWritableHandle(false);
+        const isNotFound = err instanceof DOMException && err.name === 'NotFoundError';
+        const isSecurityError = err instanceof DOMException && err.name === 'SecurityError';
+        if (isSecurityError) {
+          iframeBlockedRef.current = true;
+        }
+        if (isNotFound) {
+          fileHandleRef.current = null;
+          void saveFileHandle(null);
+        }
+        triggerBrowserDownload(bytes, targetFileName);
+        setSaveState({
+          status: 'permission_needed',
+          reason: isSecurityError
+            ? 'O navegador bloqueou a gravação direta nesta janela incorporada. Uma cópia atualizada foi baixada; abra em nova aba para gravar direto no arquivo.'
+            : isNotFound
+              ? 'Não foi possível localizar o arquivo vinculado. Uma cópia atualizada foi baixada; clique em "Permitir acesso ao arquivo" para selecionar novamente.'
+              : 'O navegador não permitiu gravar diretamente no arquivo. Uma cópia atualizada foi baixada; clique em "Permitir acesso ao arquivo" para autorizar.',
+          blockedByIframe: isSecurityError || iframeBlockedRef.current,
+        });
       }
     },
     [
@@ -411,47 +496,107 @@ export default function App() {
     ]
   );
 
-  const handleLinkSaveFile = async () => {
+  const handleLinkSaveFile = useCallback(async () => {
     const suggested = fileName ?? 'controle_provas.xls';
+    const targetSheet = sheetName ?? 'provas';
     const bytes = buildWorkbookBytes(exams, {
       fileName: suggested,
       originalWorkbook: workbookRef.current,
-      sheetName: sheetName ?? 'provas',
+      sheetName: targetSheet,
       hasHeaderRow,
       headerValues,
       disciplinasCatalog,
       examTypesCatalog,
     });
 
-    try {
-      const handle = await trySaveAsWithFileSystemPicker(suggested, bytes);
-      if (handle) {
-        fileHandleRef.current = handle;
-        setHasWritableHandle(true);
-        setFileName(handle.name);
-        setSaveState({status: 'saved', savedAt: formatCurrentTime()});
-        return;
-      }
-      triggerBrowserDownload(bytes, suggested);
-      setSaveState({
-        status: 'readonly_fallback',
-        reason:
-          'Este ambiente não permite sobrescrever arquivos diretamente; uma cópia atualizada foi baixada.',
+    const outcome = await trySaveAsWithFileSystemPicker(suggested, bytes);
+    if (outcome.status === 'saved') {
+      fileHandleRef.current = outcome.handle;
+      void saveFileHandle(outcome.handle);
+      setHasWritableHandle(true);
+      iframeBlockedRef.current = false;
+      setFileName(outcome.handle.name);
+      persistBrowserState(exams, {
+        fileName: outcome.handle.name,
+        sheetName: targetSheet,
+        hasHeaderRow,
+        headerValues,
       });
-    } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') {
-        return;
-      }
-      triggerBrowserDownload(bytes, suggested);
+      setSaveState({status: 'saved', savedAt: formatCurrentTime()});
+      return;
     }
-  };
+
+    if (outcome.status === 'cancelled') {
+      return;
+    }
+
+    if (outcome.blockedByIframe) {
+      iframeBlockedRef.current = true;
+    }
+    triggerBrowserDownload(bytes, suggested);
+    setSaveState({
+      status: 'permission_needed',
+      reason: outcome.reason,
+      blockedByIframe: outcome.blockedByIframe || iframeBlockedRef.current,
+    });
+  }, [
+    exams,
+    fileName,
+    sheetName,
+    hasHeaderRow,
+    headerValues,
+    disciplinasCatalog,
+    examTypesCatalog,
+    persistBrowserState,
+  ]);
+
+  const handleRequestFileAccess = useCallback(async () => {
+    const existingHandle = fileHandleRef.current;
+    if (existingHandle) {
+      const perm = await requestFileHandlePermission(existingHandle);
+      if (perm === 'granted') {
+        setHasWritableHandle(true);
+        iframeBlockedRef.current = false;
+        const targetFileName = fileName ?? existingHandle.name ?? 'controle_provas.xls';
+        const targetSheetName = sheetName ?? 'provas';
+        const bytes = buildWorkbookBytes(exams, {
+          fileName: targetFileName,
+          originalWorkbook: workbookRef.current,
+          sheetName: targetSheetName,
+          hasHeaderRow,
+          headerValues,
+          disciplinasCatalog,
+          examTypesCatalog,
+        });
+        try {
+          const ok = await writeBufferToFileHandle(existingHandle, bytes);
+          if (ok) {
+            setSaveState({status: 'saved', savedAt: formatCurrentTime()});
+            return;
+          }
+        } catch {
+          // Fall back to save picker below
+        }
+      }
+    }
+    await handleLinkSaveFile();
+  }, [
+    exams,
+    fileName,
+    sheetName,
+    hasHeaderRow,
+    headerValues,
+    disciplinasCatalog,
+    examTypesCatalog,
+    handleLinkSaveFile,
+  ]);
 
   const handleHeaderSaveClick = async () => {
-    if (fileHandleRef.current) {
+    if (fileHandleRef.current && hasWritableHandle) {
       await autoSaveToFile(exams);
       return;
     }
-    await handleLinkSaveFile();
+    await handleRequestFileAccess();
   };
 
   const handleLoadSample = () => {
@@ -460,6 +605,7 @@ export default function App() {
     workbookRef.current = null;
     void clearWorkbookBuffer();
     fileHandleRef.current = null;
+    void saveFileHandle(null);
     setHasWritableHandle(false);
     setSaveState({status: 'idle'});
     setExams(sample);
@@ -493,6 +639,8 @@ export default function App() {
     workbookRef.current = null;
     void clearWorkbookBuffer();
     fileHandleRef.current = null;
+    void saveFileHandle(null);
+    iframeBlockedRef.current = false;
     setHasWritableHandle(false);
     setSaveState({status: 'idle'});
     setExams([]);
@@ -754,6 +902,40 @@ export default function App() {
             <span>{reminderSentToast}</span>
           </div>
         )}
+        {fileName !== null && saveState.status === 'permission_needed' && (
+          <div
+            role="status"
+            className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-950"
+          >
+            <div className="flex items-start sm:items-center gap-2.5">
+              <ShieldAlert
+                className="w-4 h-4 text-amber-700 shrink-0 mt-0.5 sm:mt-0"
+                aria-hidden="true"
+              />
+              <span>{saveState.reason}</span>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {saveState.blockedByIframe && typeof window !== 'undefined' && (
+                <a
+                  href={window.location.href}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-blue-800 bg-white border border-blue-200 hover:bg-blue-50 rounded-lg transition-colors whitespace-nowrap"
+                >
+                  <ExternalLink className="w-3.5 h-3.5" aria-hidden="true" />
+                  Abrir em nova aba
+                </a>
+              )}
+              <button
+                type="button"
+                onClick={handleRequestFileAccess}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white bg-amber-700 hover:bg-amber-800 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
+              >
+                Permitir acesso ao arquivo
+              </button>
+            </div>
+          </div>
+        )}
         {/* 1. Active View (Calendário / Tabela / Lembretes) */}
         {activeView === 'calendar' && (
           <div className="space-y-3">
@@ -909,6 +1091,7 @@ export default function App() {
           onLoadSample={handleLoadSample}
           onExportXls={handleExportXls}
           onClearSpreadsheet={handleClearSpreadsheet}
+          onRequestFileAccess={handleRequestFileAccess}
           fileInputRef={fileInputRef}
         />
       </main>

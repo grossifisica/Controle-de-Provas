@@ -49,7 +49,31 @@ const SPREADSHEET_PICKER_TYPES: PickerAcceptType[] = [
 export type OpenPickerOutcome =
   | {status: 'picked'; file: File; handle: FileSystemFileHandleLike}
   | {status: 'cancelled'}
-  | {status: 'fallback'};
+  | {status: 'fallback'; blockedByIframe?: boolean};
+
+export type SavePickerOutcome =
+  | {status: 'saved'; handle: FileSystemFileHandleLike}
+  | {status: 'cancelled'}
+  | {status: 'blocked'; reason: string; blockedByIframe?: boolean};
+
+export async function requestFileHandlePermission(
+  handle: FileSystemFileHandleLike
+): Promise<'granted' | 'denied' | 'prompt' | 'error'> {
+  try {
+    if (typeof handle.queryPermission === 'function') {
+      const current = await handle.queryPermission({mode: 'readwrite'});
+      if (current === 'granted') {
+        return 'granted';
+      }
+    }
+    if (typeof handle.requestPermission === 'function') {
+      return await handle.requestPermission({mode: 'readwrite'});
+    }
+    return 'granted';
+  } catch {
+    return 'error';
+  }
+}
 
 export async function tryOpenWithFileSystemPicker(): Promise<OpenPickerOutcome> {
   const win = window as WindowWithFileSystem;
@@ -67,19 +91,16 @@ export async function tryOpenWithFileSystemPicker(): Promise<OpenPickerOutcome> 
       return {status: 'cancelled'};
     }
 
-    if (typeof handle.requestPermission === 'function') {
-      try {
-        await handle.requestPermission({mode: 'readwrite'});
-      } catch {
-        // Permission request can still allow read even if write is deferred
-      }
-    }
+    await requestFileHandlePermission(handle);
 
     const file = await handle.getFile();
     return {status: 'picked', file, handle};
   } catch (err) {
     if (err instanceof DOMException && err.name === 'AbortError') {
       return {status: 'cancelled'};
+    }
+    if (err instanceof DOMException && err.name === 'SecurityError') {
+      return {status: 'fallback', blockedByIframe: true};
     }
     return {status: 'fallback'};
   }
@@ -114,14 +135,9 @@ export async function writeBufferToFileHandle(
   handle: FileSystemFileHandleLike,
   buffer: Uint8Array
 ): Promise<boolean> {
-  if (typeof handle.queryPermission === 'function' && typeof handle.requestPermission === 'function') {
-    const perm = await handle.queryPermission({mode: 'readwrite'});
-    if (perm !== 'granted') {
-      const requested = await handle.requestPermission({mode: 'readwrite'});
-      if (requested !== 'granted') {
-        return false;
-      }
-    }
+  const perm = await requestFileHandlePermission(handle);
+  if (perm !== 'granted') {
+    return false;
   }
 
   const writable = await handle.createWritable();
@@ -134,10 +150,13 @@ export async function writeBufferToFileHandle(
 export async function trySaveAsWithFileSystemPicker(
   suggestedName: string,
   buffer: Uint8Array
-): Promise<FileSystemFileHandleLike | null> {
+): Promise<SavePickerOutcome> {
   const win = window as WindowWithFileSystem;
   if (typeof win.showSaveFilePicker !== 'function') {
-    return null;
+    return {
+      status: 'blocked',
+      reason: 'Este navegador não suporta gravação direta em arquivo local.',
+    };
   }
 
   try {
@@ -145,13 +164,30 @@ export async function trySaveAsWithFileSystemPicker(
       suggestedName,
       types: SPREADSHEET_PICKER_TYPES,
     });
-    await writeBufferToFileHandle(handle, buffer);
-    return handle;
+    const ok = await writeBufferToFileHandle(handle, buffer);
+    if (!ok) {
+      return {
+        status: 'blocked',
+        reason: 'Permissão de escrita negada pelo navegador.',
+      };
+    }
+    return {status: 'saved', handle};
   } catch (err) {
     if (err instanceof DOMException && err.name === 'AbortError') {
-      throw err;
+      return {status: 'cancelled'};
     }
-    return null;
+    if (err instanceof DOMException && err.name === 'SecurityError') {
+      return {
+        status: 'blocked',
+        reason:
+          'O navegador bloqueou o acesso direto ao arquivo dentro desta janela incorporada. Abra em uma nova aba para conceder acesso.',
+        blockedByIframe: true,
+      };
+    }
+    return {
+      status: 'blocked',
+      reason: 'Não foi possível obter permissão de gravação direta neste navegador.',
+    };
   }
 }
 

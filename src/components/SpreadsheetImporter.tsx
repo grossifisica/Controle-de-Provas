@@ -3,11 +3,13 @@ import {
   AlertCircle,
   CheckCircle2,
   Download,
+  ExternalLink,
   FileSpreadsheet,
   FolderOpen,
   HardDrive,
   Loader2,
   RefreshCw,
+  ShieldAlert,
   X,
 } from 'lucide-react';
 import {downloadTemplateXls} from '../utils/xlsParser';
@@ -15,7 +17,8 @@ import {downloadTemplateXls} from '../utils/xlsParser';
 export type FileSaveState =
   | {status: 'idle'}
   | {status: 'saving'}
-  | {status: 'saved'; savedAt: string}
+  | {status: 'saved'; savedAt: string; viaDownload?: boolean}
+  | {status: 'permission_needed'; reason: string; blockedByIframe?: boolean}
   | {status: 'readonly_fallback'; reason: string}
   | {status: 'error'; message: string};
 
@@ -34,6 +37,7 @@ interface SpreadsheetImporterProps {
   onLoadSample: () => void;
   onExportXls: () => void;
   onClearSpreadsheet: () => void;
+  onRequestFileAccess?: () => void;
   fileInputRef: React.RefObject<HTMLInputElement | null>;
 }
 
@@ -64,6 +68,7 @@ export const SpreadsheetImporter: React.FC<SpreadsheetImporterProps> = ({
   onLoadSample,
   onExportXls,
   onClearSpreadsheet,
+  onRequestFileAccess,
   fileInputRef,
 }) => {
   const [isDragging, setIsDragging] = useState(false);
@@ -117,8 +122,31 @@ export const SpreadsheetImporter: React.FC<SpreadsheetImporterProps> = ({
       return (
         <span className="inline-flex items-center gap-1.5 text-xs text-slate-600 tabular-nums">
           <CheckCircle2 className="w-3.5 h-3.5 text-blue-700 shrink-0" aria-hidden="true" />
-          Salvo automaticamente no arquivo às {saveState.savedAt}
+          {saveState.viaDownload
+            ? `Arquivo .xls atualizado salvo automaticamente (Downloads) às ${saveState.savedAt}`
+            : `Salvo automaticamente no arquivo às ${saveState.savedAt}`}
         </span>
+      );
+    }
+    if (saveState.status === 'permission_needed') {
+      return (
+        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-amber-800">
+          <span className="inline-flex items-center gap-1.5 font-medium">
+            <ShieldAlert className="w-3.5 h-3.5 text-amber-600 shrink-0" aria-hidden="true" />
+            {saveState.reason}
+          </span>
+          {saveState.blockedByIframe && typeof window !== 'undefined' && (
+            <a
+              href={window.location.href}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 font-semibold text-blue-700 hover:text-blue-800 underline underline-offset-2 whitespace-nowrap"
+            >
+              <ExternalLink className="w-3 h-3" aria-hidden="true" />
+              Abrir em nova aba
+            </a>
+          )}
+        </div>
       );
     }
     if (saveState.status === 'error') {
@@ -133,7 +161,7 @@ export const SpreadsheetImporter: React.FC<SpreadsheetImporterProps> = ({
       return (
         <span className="inline-flex items-center gap-1.5 text-xs text-slate-600">
           <HardDrive className="w-3.5 h-3.5 text-blue-700 shrink-0" aria-hidden="true" />
-          Salvamento automático direto no arquivo ativo
+          Salvamento automático direto no arquivo local após qualquer alteração
         </span>
       );
     }
@@ -141,7 +169,7 @@ export const SpreadsheetImporter: React.FC<SpreadsheetImporterProps> = ({
       <span className="text-xs text-slate-500">
         {saveState.status === 'readonly_fallback'
           ? saveState.reason
-          : 'Clique em Salvar alterações no cabeçalho para gravar no disco ou use Baixar .xls.'}
+          : 'Qualquer alteração salva automaticamente o arquivo .xls atualizado (use Permitir acesso ao arquivo para gravar direto no original).'}
       </span>
     );
   };
@@ -294,6 +322,17 @@ export const SpreadsheetImporter: React.FC<SpreadsheetImporterProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            {!hasWritableHandle && onRequestFileAccess && (
+              <button
+                type="button"
+                onClick={onRequestFileAccess}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-amber-900 bg-amber-50 border border-amber-300 hover:bg-amber-100 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <ShieldAlert className="w-3.5 h-3.5 text-amber-700" aria-hidden="true" />
+                Permitir acesso ao arquivo
+              </button>
+            )}
+
             <button
               type="button"
               onClick={onOpenFileClick}
