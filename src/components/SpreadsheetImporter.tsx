@@ -18,6 +18,7 @@ export type FileSaveState =
   | {status: 'idle'}
   | {status: 'saving'}
   | {status: 'saved'; savedAt: string; viaDownload?: boolean}
+  | {status: 'reloaded'; reloadedAt: string}
   | {status: 'permission_needed'; reason: string; blockedByIframe?: boolean}
   | {status: 'readonly_fallback'; reason: string}
   | {status: 'error'; message: string};
@@ -38,6 +39,7 @@ interface SpreadsheetImporterProps {
   onExportXls: () => void;
   onClearSpreadsheet: () => void;
   onRequestFileAccess?: () => void;
+  accessActionLabel?: string;
   fileInputRef: React.RefObject<HTMLInputElement | null>;
 }
 
@@ -69,6 +71,7 @@ export const SpreadsheetImporter: React.FC<SpreadsheetImporterProps> = ({
   onExportXls,
   onClearSpreadsheet,
   onRequestFileAccess,
+  accessActionLabel = 'Permitir acesso ao arquivo',
   fileInputRef,
 }) => {
   const [isDragging, setIsDragging] = useState(false);
@@ -125,6 +128,14 @@ export const SpreadsheetImporter: React.FC<SpreadsheetImporterProps> = ({
           {saveState.viaDownload
             ? `Arquivo .xls atualizado salvo automaticamente (Downloads) às ${saveState.savedAt}`
             : `Salvo automaticamente no arquivo às ${saveState.savedAt}`}
+        </span>
+      );
+    }
+    if (saveState.status === 'reloaded') {
+      return (
+        <span className="inline-flex items-center gap-1.5 text-xs text-slate-600 tabular-nums">
+          <CheckCircle2 className="w-3.5 h-3.5 text-blue-700 shrink-0" aria-hidden="true" />
+          Provas recarregadas do arquivo .xls às {saveState.reloadedAt}
         </span>
       );
     }
@@ -329,7 +340,7 @@ export const SpreadsheetImporter: React.FC<SpreadsheetImporterProps> = ({
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-amber-900 bg-amber-50 border border-amber-300 hover:bg-amber-100 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
               >
                 <ShieldAlert className="w-3.5 h-3.5 text-amber-700" aria-hidden="true" />
-                Permitir acesso ao arquivo
+                {accessActionLabel}
               </button>
             )}
 

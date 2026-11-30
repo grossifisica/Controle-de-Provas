@@ -56,6 +56,26 @@ export type SavePickerOutcome =
   | {status: 'cancelled'}
   | {status: 'blocked'; reason: string; blockedByIframe?: boolean};
 
+export async function queryFileHandlePermissions(
+  handle: FileSystemFileHandleLike
+): Promise<{
+  read: 'granted' | 'denied' | 'prompt';
+  readwrite: 'granted' | 'denied' | 'prompt';
+  supportsQuery: boolean;
+}> {
+  if (typeof handle.queryPermission !== 'function') {
+    return {read: 'prompt', readwrite: 'prompt', supportsQuery: false};
+  }
+  try {
+    const readwrite = await handle.queryPermission({mode: 'readwrite'});
+    const read =
+      readwrite === 'granted' ? 'granted' : await handle.queryPermission({mode: 'read'});
+    return {read, readwrite, supportsQuery: true};
+  } catch {
+    return {read: 'prompt', readwrite: 'prompt', supportsQuery: true};
+  }
+}
+
 export async function requestFileHandlePermission(
   handle: FileSystemFileHandleLike
 ): Promise<'granted' | 'denied' | 'prompt' | 'error'> {

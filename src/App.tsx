@@ -17,6 +17,7 @@ import {
 } from './types/exam';
 import {
   FileSystemFileHandleLike,
+  queryFileHandlePermissions,
   requestFileHandlePermission,
   triggerBrowserDownload,
   tryGetDroppedFileHandle,
@@ -59,6 +60,7 @@ interface StoredAppState {
   examTypesCatalog?: ExamTypeCatalogEntry[];
   infoExamTypes?: string[];
   printConfig?: PrintConfig;
+  isSample?: boolean;
 }
 
 function pickInitialMonthForExams(exams: ExamRecord[]): Date {
@@ -97,6 +99,8 @@ export default function App() {
   const fileHandleRef = useRef<FileSystemFileHandleLike | null>(null);
   const workbookRef = useRef<XLSX.WorkBook | null>(null);
   const iframeBlockedRef = useRef<boolean>(false);
+  const hasPendingLocalEditsRef = useRef<boolean>(false);
+  const isSampleRef = useRef<boolean>(false);
 
   const [activeView, setActiveView] = useState<ActiveView>('calendar');
   const [exams, setExams] = useState<ExamRecord[]>([]);
@@ -112,6 +116,7 @@ export default function App() {
   const [isLoading, setIsLoading] = useState(false);
 
   const [hasWritableHandle, setHasWritableHandle] = useState(false);
+  const [needsStartupReload, setNeedsStartupReload] = useState(false);
   const [saveState, setSaveState] = useState<FileSaveState>({status: 'idle'});
 
   const [currentMonthDate, setCurrentMonthDate] = useState<Date>(() => {
@@ -129,128 +134,6 @@ export default function App() {
 
   const [reminderSentToast, setReminderSentToast] = useState<string | null>(null);
 
-  useEffect(() => {
-    try {
-      const raw = window.localStorage.getItem(STORAGE_KEY);
-      if (!raw) return;
-      const parsed = JSON.parse(raw) as StoredAppState;
-      if (parsed && Array.isArray(parsed.exams) && parsed.fileName) {
-        const normalizedExams = parsed.exams.map((item) => {
-          const legacy = item as ExamRecord & {emailProfessor?: string};
-          return {
-            ...item,
-            celularProfessor:
-              legacy.celularProfessor ??
-              (legacy.emailProfessor && !legacy.emailProfessor.includes('@')
-                ? legacy.emailProfessor
-                : ''),
-            lembreteEnviado: Boolean(item.lembreteEnviado),
-          };
-        });
-        setExams(normalizedExams);
-        setDisciplinasCatalog(
-          Array.isArray(parsed.disciplinasCatalog)
-            ? parsed.disciplinasCatalog.map((d) => {
-                const legacy = d as DisciplinaCatalogEntry & {email?: string};
-                return {
-                  ...d,
-                  celular:
-                    legacy.celular ??
-                    (legacy.email && !legacy.email.includes('@') ? legacy.email : undefined),
-                };
-              })
-            : []
-        );
-        if (Array.isArray(parsed.examTypesCatalog)) {
-          setExamTypesCatalog(parsed.examTypesCatalog);
-        } else if (Array.isArray(parsed.infoExamTypes)) {
-          setExamTypesCatalog(
-            parsed.infoExamTypes.map((tipo) => ({tipo, sigla: ''}))
-          );
-        } else {
-          setExamTypesCatalog([]);
-        }
-        if (parsed.printConfig) {
-          setPrintConfig({
-            colegio: parsed.printConfig.colegio ?? '',
-            trimestre: parsed.printConfig.trimestre ?? '',
-            observacao: parsed.printConfig.observacao ?? '',
-          });
-        }
-        setFileName(parsed.fileName);
-        setSheetName(parsed.sheetName || 'provas');
-        setHasHeaderRow(parsed.hasHeaderRow ?? true);
-        setHeaderValues(
-          Array.isArray(parsed.headerValues) && parsed.headerValues.length >= 8
-            ? DEFAULT_HEADERS.map((def, i) => parsed.headerValues?.[i] || def)
-            : DEFAULT_HEADERS
-        );
-        setCurrentMonthDate(pickInitialMonthForExams(normalizedExams));
-
-        const syncBuf = loadWorkbookBufferSync();
-        if (syncBuf) {
-          const wb = XLSX.read(syncBuf, {type: 'array', cellDates: false});
-          workbookRef.current = wb;
-          const hasStoredPrint = Boolean(
-            parsed.printConfig &&
-              (parsed.printConfig.colegio ||
-                parsed.printConfig.trimestre ||
-                parsed.printConfig.observacao)
-          );
-          if (!hasStoredPrint) {
-            setPrintConfig(parseImprimirSheet(wb));
-          }
-        } else {
-          void loadWorkbookBuffer().then((asyncBuf) => {
-            if (asyncBuf && !workbookRef.current) {
-              try {
-                const wb = XLSX.read(asyncBuf, {type: 'array', cellDates: false});
-                workbookRef.current = wb;
-                const hasStoredPrint = Boolean(
-                  parsed.printConfig &&
-                    (parsed.printConfig.colegio ||
-                      parsed.printConfig.trimestre ||
-                      parsed.printConfig.observacao)
-                );
-                if (!hasStoredPrint) {
-                  setPrintConfig(parseImprimirSheet(wb));
-                }
-              } catch {
-                // Ignore corrupted cached workbook
-              }
-            }
-          });
-        }
-
-        void loadFileHandle().then(async (restoredHandle) => {
-          if (restoredHandle && !fileHandleRef.current) {
-            fileHandleRef.current = restoredHandle;
-            let perm: 'granted' | 'denied' | 'prompt' = 'prompt';
-            try {
-              if (typeof restoredHandle.queryPermission === 'function') {
-                perm = await restoredHandle.queryPermission({mode: 'readwrite'});
-              }
-            } catch {
-              perm = 'prompt';
-            }
-            if (perm === 'granted') {
-              setHasWritableHandle(true);
-            } else {
-              setHasWritableHandle(false);
-              setSaveState({
-                status: 'permission_needed',
-                reason:
-                  'O navegador exige sua autorização para continuar gravando alterações diretamente no arquivo .xls.',
-              });
-            }
-          }
-        });
-      }
-    } catch {
-      // Ignore invalid stored state
-    }
-  }, []);
-
   const persistBrowserState = useCallback(
     (
       nextExams: ExamRecord[],
@@ -262,6 +145,7 @@ export default function App() {
         disciplinasCatalog?: DisciplinaCatalogEntry[];
         examTypesCatalog?: ExamTypeCatalogEntry[];
         printConfig?: PrintConfig;
+        isSample?: boolean;
       }
     ) => {
       try {
@@ -274,6 +158,7 @@ export default function App() {
           disciplinasCatalog: meta.disciplinasCatalog ?? disciplinasCatalog,
           examTypesCatalog: meta.examTypesCatalog ?? examTypesCatalog,
           printConfig: meta.printConfig ?? printConfig,
+          isSample: meta.isSample ?? isSampleRef.current,
         };
         window.localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
       } catch {
@@ -287,7 +172,7 @@ export default function App() {
     async (
       file: File,
       handle: FileSystemFileHandleLike | null,
-      options?: {blockedByIframe?: boolean}
+      options?: {blockedByIframe?: boolean; isReload?: boolean; skipPermissionRequest?: boolean}
     ) => {
       setIsLoading(true);
       setErrorMessage(null);
@@ -301,15 +186,28 @@ export default function App() {
         fileHandleRef.current = handle;
         void saveFileHandle(handle);
 
+        hasPendingLocalEditsRef.current = false;
+        isSampleRef.current = false;
+        setNeedsStartupReload(false);
+
         let writable = false;
         if (handle) {
-          const perm = await requestFileHandlePermission(handle);
-          writable = perm === 'granted';
+          if (options?.skipPermissionRequest) {
+            const perms = await queryFileHandlePermissions(handle);
+            writable = perms.readwrite === 'granted';
+          } else {
+            const perm = await requestFileHandlePermission(handle);
+            writable = perm === 'granted';
+          }
         }
         setHasWritableHandle(writable);
         if (writable) {
           iframeBlockedRef.current = false;
-          setSaveState({status: 'idle'});
+          setSaveState(
+            options?.isReload
+              ? {status: 'reloaded', reloadedAt: formatCurrentTime()}
+              : {status: 'idle'}
+          );
         } else {
           const blocked = Boolean(options?.blockedByIframe);
           if (blocked) {
@@ -319,9 +217,11 @@ export default function App() {
             status: 'permission_needed',
             reason: blocked
               ? 'O navegador bloqueou o acesso direto ao arquivo dentro desta janela incorporada. Abra em uma nova aba ou clique em "Permitir acesso ao arquivo".'
-              : handle
-                ? 'O navegador ainda não concedeu acesso de gravação direta ao arquivo. Clique em "Permitir acesso ao arquivo" para autorizar.'
-                : 'Arquivo aberto sem permissão de gravação direta. Clique em "Permitir acesso ao arquivo" para autorizar a gravação automática no .xls.',
+              : options?.isReload
+                ? 'Provas recarregadas do arquivo .xls. Clique em "Permitir acesso ao arquivo" para habilitar o salvamento automático direto nele.'
+                : handle
+                  ? 'O navegador ainda não concedeu acesso de gravação direta ao arquivo. Clique em "Permitir acesso ao arquivo" para autorizar.'
+                  : 'Arquivo aberto sem permissão de gravação direta. Clique em "Permitir acesso ao arquivo" para autorizar a gravação automática no .xls.',
             blockedByIframe: blocked,
           });
         }
@@ -350,6 +250,7 @@ export default function App() {
           disciplinasCatalog: result.disciplinasCatalog,
           examTypesCatalog: result.examTypesCatalog,
           printConfig: result.printConfig,
+          isSample: false,
         });
       } catch (err) {
         const message =
@@ -364,7 +265,158 @@ export default function App() {
     [persistBrowserState]
   );
 
-  const handleOpenFileClick = async () => {
+  const loadParsedFileRef = useRef(loadParsedFile);
+  loadParsedFileRef.current = loadParsedFile;
+
+  useEffect(() => {
+    let storedFileName: string | null = null;
+    let storedIsSample = false;
+
+    try {
+      const raw = window.localStorage.getItem(STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as StoredAppState;
+        if (parsed && Array.isArray(parsed.exams) && parsed.fileName) {
+          storedFileName = parsed.fileName;
+          storedIsSample = Boolean(parsed.isSample);
+          isSampleRef.current = storedIsSample;
+
+          const normalizedExams = parsed.exams.map((item) => {
+            const legacy = item as ExamRecord & {emailProfessor?: string};
+            return {
+              ...item,
+              celularProfessor:
+                legacy.celularProfessor ??
+                (legacy.emailProfessor && !legacy.emailProfessor.includes('@')
+                  ? legacy.emailProfessor
+                  : ''),
+              lembreteEnviado: Boolean(item.lembreteEnviado),
+            };
+          });
+          setExams(normalizedExams);
+          setDisciplinasCatalog(
+            Array.isArray(parsed.disciplinasCatalog)
+              ? parsed.disciplinasCatalog.map((d) => {
+                  const legacy = d as DisciplinaCatalogEntry & {email?: string};
+                  return {
+                    ...d,
+                    celular:
+                      legacy.celular ??
+                      (legacy.email && !legacy.email.includes('@') ? legacy.email : undefined),
+                  };
+                })
+              : []
+          );
+          if (Array.isArray(parsed.examTypesCatalog)) {
+            setExamTypesCatalog(parsed.examTypesCatalog);
+          } else if (Array.isArray(parsed.infoExamTypes)) {
+            setExamTypesCatalog(
+              parsed.infoExamTypes.map((tipo) => ({tipo, sigla: ''}))
+            );
+          } else {
+            setExamTypesCatalog([]);
+          }
+          if (parsed.printConfig) {
+            setPrintConfig({
+              colegio: parsed.printConfig.colegio ?? '',
+              trimestre: parsed.printConfig.trimestre ?? '',
+              observacao: parsed.printConfig.observacao ?? '',
+            });
+          }
+          setFileName(parsed.fileName);
+          setSheetName(parsed.sheetName || 'provas');
+          setHasHeaderRow(parsed.hasHeaderRow ?? true);
+          setHeaderValues(
+            Array.isArray(parsed.headerValues) && parsed.headerValues.length >= 8
+              ? DEFAULT_HEADERS.map((def, i) => parsed.headerValues?.[i] || def)
+              : DEFAULT_HEADERS
+          );
+          setCurrentMonthDate(pickInitialMonthForExams(normalizedExams));
+
+          const syncBuf = loadWorkbookBufferSync();
+          if (syncBuf) {
+            const wb = XLSX.read(syncBuf, {type: 'array', cellDates: false});
+            workbookRef.current = wb;
+            const hasStoredPrint = Boolean(
+              parsed.printConfig &&
+                (parsed.printConfig.colegio ||
+                  parsed.printConfig.trimestre ||
+                  parsed.printConfig.observacao)
+            );
+            if (!hasStoredPrint) {
+              setPrintConfig(parseImprimirSheet(wb));
+            }
+          } else {
+            void loadWorkbookBuffer().then((asyncBuf) => {
+              if (asyncBuf && !workbookRef.current) {
+                try {
+                  const wb = XLSX.read(asyncBuf, {type: 'array', cellDates: false});
+                  workbookRef.current = wb;
+                  const hasStoredPrint = Boolean(
+                    parsed.printConfig &&
+                      (parsed.printConfig.colegio ||
+                        parsed.printConfig.trimestre ||
+                        parsed.printConfig.observacao)
+                  );
+                  if (!hasStoredPrint) {
+                    setPrintConfig(parseImprimirSheet(wb));
+                  }
+                } catch {
+                  // Ignore corrupted cached workbook
+                }
+              }
+            });
+          }
+        }
+      }
+    } catch {
+      // Ignore invalid stored state
+    }
+
+    void loadFileHandle().then(async (restoredHandle) => {
+      if (hasPendingLocalEditsRef.current) {
+        return;
+      }
+
+      if (restoredHandle) {
+        fileHandleRef.current = restoredHandle;
+        const perms = await queryFileHandlePermissions(restoredHandle);
+
+        if (perms.read === 'granted' || !perms.supportsQuery) {
+          try {
+            const diskFile = await restoredHandle.getFile();
+            await loadParsedFileRef.current(diskFile, restoredHandle, {
+              isReload: true,
+              skipPermissionRequest: perms.readwrite !== 'granted',
+            });
+            return;
+          } catch {
+            // Permission prompt or unreadable file; solicit access below
+          }
+        }
+
+        setHasWritableHandle(false);
+        setNeedsStartupReload(true);
+        setSaveState({
+          status: 'permission_needed',
+          reason: `Ao abrir o aplicativo, autorize o acesso para recarregar as provas diretamente do arquivo "${restoredHandle.name}".`,
+        });
+        return;
+      }
+
+      if (storedFileName && !storedIsSample) {
+        setHasWritableHandle(false);
+        setNeedsStartupReload(true);
+        setSaveState({
+          status: 'permission_needed',
+          reason: `O navegador não mantém acesso automático ao arquivo "${storedFileName}" após fechar ou recarregar. Selecione o arquivo para recarregar as provas atualizadas.`,
+          blockedByIframe: iframeBlockedRef.current,
+        });
+      }
+    });
+  }, []);
+
+  const handleOpenFileClick = useCallback(async () => {
     const outcome = await tryOpenWithFileSystemPicker();
     if (outcome.status === 'picked') {
       iframeBlockedRef.current = false;
@@ -375,7 +427,7 @@ export default function App() {
       iframeBlockedRef.current = Boolean(outcome.blockedByIframe);
       fileInputRef.current?.click();
     }
-  };
+  }, [loadParsedFile]);
 
   const handleFileInputSelected = async (file: File) => {
     await loadParsedFile(file, null, {blockedByIframe: iframeBlockedRef.current});
@@ -449,6 +501,7 @@ export default function App() {
       try {
         const ok = await writeBufferToFileHandle(handle, bytes);
         if (ok) {
+          hasPendingLocalEditsRef.current = false;
           setHasWritableHandle(true);
           iframeBlockedRef.current = false;
           setSaveState({status: 'saved', savedAt: formatCurrentTime()});
@@ -514,6 +567,9 @@ export default function App() {
       fileHandleRef.current = outcome.handle;
       void saveFileHandle(outcome.handle);
       setHasWritableHandle(true);
+      setNeedsStartupReload(false);
+      hasPendingLocalEditsRef.current = false;
+      isSampleRef.current = false;
       iframeBlockedRef.current = false;
       setFileName(outcome.handle.name);
       persistBrowserState(exams, {
@@ -521,6 +577,7 @@ export default function App() {
         sheetName: targetSheet,
         hasHeaderRow,
         headerValues,
+        isSample: false,
       });
       setSaveState({status: 'saved', savedAt: formatCurrentTime()});
       return;
@@ -552,6 +609,24 @@ export default function App() {
 
   const handleRequestFileAccess = useCallback(async () => {
     const existingHandle = fileHandleRef.current;
+
+    if (needsStartupReload && !hasPendingLocalEditsRef.current) {
+      if (existingHandle) {
+        const perm = await requestFileHandlePermission(existingHandle);
+        if (perm === 'granted') {
+          try {
+            const freshFile = await existingHandle.getFile();
+            await loadParsedFile(freshFile, existingHandle, {isReload: true});
+            return;
+          } catch {
+            // File may have been moved/deleted; fall through to file picker
+          }
+        }
+      }
+      await handleOpenFileClick();
+      return;
+    }
+
     if (existingHandle) {
       const perm = await requestFileHandlePermission(existingHandle);
       if (perm === 'granted') {
@@ -571,6 +646,7 @@ export default function App() {
         try {
           const ok = await writeBufferToFileHandle(existingHandle, bytes);
           if (ok) {
+            hasPendingLocalEditsRef.current = false;
             setSaveState({status: 'saved', savedAt: formatCurrentTime()});
             return;
           }
@@ -581,6 +657,7 @@ export default function App() {
     }
     await handleLinkSaveFile();
   }, [
+    needsStartupReload,
     exams,
     fileName,
     sheetName,
@@ -588,6 +665,8 @@ export default function App() {
     headerValues,
     disciplinasCatalog,
     examTypesCatalog,
+    loadParsedFile,
+    handleOpenFileClick,
     handleLinkSaveFile,
   ]);
 
@@ -606,6 +685,9 @@ export default function App() {
     void clearWorkbookBuffer();
     fileHandleRef.current = null;
     void saveFileHandle(null);
+    hasPendingLocalEditsRef.current = false;
+    isSampleRef.current = true;
+    setNeedsStartupReload(false);
     setHasWritableHandle(false);
     setSaveState({status: 'idle'});
     setExams(sample);
@@ -632,6 +714,7 @@ export default function App() {
       disciplinasCatalog: catalog.disciplinasCatalog,
       examTypesCatalog: catalog.examTypesCatalog,
       printConfig: DEFAULT_PRINT_CONFIG,
+      isSample: true,
     });
   };
 
@@ -641,6 +724,9 @@ export default function App() {
     fileHandleRef.current = null;
     void saveFileHandle(null);
     iframeBlockedRef.current = false;
+    hasPendingLocalEditsRef.current = false;
+    isSampleRef.current = false;
+    setNeedsStartupReload(false);
     setHasWritableHandle(false);
     setSaveState({status: 'idle'});
     setExams([]);
@@ -725,6 +811,8 @@ export default function App() {
       }
     }
 
+    hasPendingLocalEditsRef.current = true;
+    setNeedsStartupReload(false);
     setExams(nextExams);
     await autoSaveToFile(nextExams, {
       fileName: nextFileName ?? undefined,
@@ -734,6 +822,8 @@ export default function App() {
 
   const handleDeleteExam = useCallback(
     async (examId: string) => {
+      hasPendingLocalEditsRef.current = true;
+      setNeedsStartupReload(false);
       const nextExams = exams.filter((item) => item.id !== examId);
       setExams(nextExams);
       setSelectedExamId((prev) => (prev === examId ? null : prev));
@@ -744,6 +834,8 @@ export default function App() {
 
   const handleMarkReminderSent = useCallback(
     async (examId: string, recipientLabel?: string) => {
+      hasPendingLocalEditsRef.current = true;
+      setNeedsStartupReload(false);
       const nextExams = exams.map((item) =>
         item.id === examId ? {...item, lembreteEnviado: true} : item
       );
@@ -941,7 +1033,9 @@ export default function App() {
                 onClick={handleRequestFileAccess}
                 className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-white bg-amber-700 hover:bg-amber-800 rounded-lg transition-colors cursor-pointer whitespace-nowrap"
               >
-                Permitir acesso ao arquivo
+                {needsStartupReload
+                  ? 'Permitir acesso e recarregar .xls'
+                  : 'Permitir acesso ao arquivo'}
               </button>
             </div>
           </div>
@@ -1102,6 +1196,11 @@ export default function App() {
           onExportXls={handleExportXls}
           onClearSpreadsheet={handleClearSpreadsheet}
           onRequestFileAccess={handleRequestFileAccess}
+          accessActionLabel={
+            needsStartupReload
+              ? 'Permitir acesso e recarregar .xls'
+              : 'Permitir acesso ao arquivo'
+          }
           fileInputRef={fileInputRef}
         />
       </main>
