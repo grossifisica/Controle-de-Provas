@@ -732,6 +732,16 @@ export default function App() {
     });
   };
 
+  const handleDeleteExam = useCallback(
+    async (examId: string) => {
+      const nextExams = exams.filter((item) => item.id !== examId);
+      setExams(nextExams);
+      setSelectedExamId((prev) => (prev === examId ? null : prev));
+      await autoSaveToFile(nextExams);
+    },
+    [exams, autoSaveToFile]
+  );
+
   const handleMarkReminderSent = useCallback(
     async (examId: string, recipientLabel?: string) => {
       const nextExams = exams.map((item) =>
@@ -1109,6 +1119,7 @@ export default function App() {
           setIsCreateModalOpen(false);
         }}
         onSaveExam={handleSaveExam}
+        onDeleteExam={handleDeleteExam}
         onMarkReminderSent={handleMarkReminderSent}
       />
     </div>
