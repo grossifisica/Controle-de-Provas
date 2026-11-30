@@ -57,6 +57,8 @@ function getReminderSummary(dataLembrete: string | null, situacao: ExamStatus): 
   return 'Lembrete programado';
 }
 
+const DEFAULT_REMINDER_DAYS_BEFORE = 10;
+
 function subtractDaysFromIso(isoDate: string, days: number): string {
   const parts = isoDate.split('-').map(Number);
   if (parts.length !== 3 || parts.some((n) => !Number.isFinite(n))) {
@@ -122,7 +124,9 @@ export const ExamDetailModal: React.FC<ExamDetailModalProps> = ({
         setSerie(exam.serie);
         setTipoProva(exam.tipoProva);
         setDataProva(exam.dataProva ?? '');
-        const suggested = exam.dataProva ? subtractDaysFromIso(exam.dataProva, 7) : '';
+        const suggested = exam.dataProva
+          ? subtractDaysFromIso(exam.dataProva, DEFAULT_REMINDER_DAYS_BEFORE)
+          : '';
         const initialReminder = exam.dataLembrete ?? suggested;
         setDataLembrete(initialReminder);
         setReminderManuallyEdited(
@@ -138,7 +142,7 @@ export const ExamDetailModal: React.FC<ExamDetailModalProps> = ({
         setSerie('');
         setTipoProva('');
         setDataProva(defaultExamDate);
-        setDataLembrete(subtractDaysFromIso(defaultExamDate, 7));
+        setDataLembrete(subtractDaysFromIso(defaultExamDate, DEFAULT_REMINDER_DAYS_BEFORE));
         setReminderManuallyEdited(false);
         setDisciplina('');
         setProfessor('');
@@ -474,7 +478,11 @@ export const ExamDetailModal: React.FC<ExamDetailModalProps> = ({
                     const nextDate = e.target.value;
                     setDataProva(nextDate);
                     if (!reminderManuallyEdited) {
-                      setDataLembrete(nextDate ? subtractDaysFromIso(nextDate, 7) : '');
+                      setDataLembrete(
+                        nextDate
+                          ? subtractDaysFromIso(nextDate, DEFAULT_REMINDER_DAYS_BEFORE)
+                          : ''
+                      );
                     }
                   }}
                   className="w-full px-3 py-2 text-sm font-mono tabular-nums bg-slate-50 border border-slate-200 rounded-lg text-slate-900 focus:bg-white focus:outline-none focus:border-blue-600"
@@ -508,17 +516,23 @@ export const ExamDetailModal: React.FC<ExamDetailModalProps> = ({
                   {getReminderSummary(dataLembrete || null, situacao)}
                 </p>
                 {dataProva &&
-                  subtractDaysFromIso(dataProva, 7) !== dataLembrete && (
+                  subtractDaysFromIso(dataProva, DEFAULT_REMINDER_DAYS_BEFORE) !==
+                    dataLembrete && (
                     <button
                       type="button"
                       onClick={() => {
-                        setDataLembrete(subtractDaysFromIso(dataProva, 7));
+                        setDataLembrete(
+                          subtractDaysFromIso(dataProva, DEFAULT_REMINDER_DAYS_BEFORE)
+                        );
                         setReminderManuallyEdited(false);
                       }}
                       className="mt-1 text-xs font-medium text-blue-700 hover:text-blue-800 underline underline-offset-2 cursor-pointer"
                     >
-                      Usar sugestão: {formatDatePtBr(subtractDaysFromIso(dataProva, 7))} (7 dias
-                      antes)
+                      Usar sugestão:{' '}
+                      {formatDatePtBr(
+                        subtractDaysFromIso(dataProva, DEFAULT_REMINDER_DAYS_BEFORE)
+                      )}{' '}
+                      (10 dias antes)
                     </button>
                   )}
               </div>
