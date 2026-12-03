@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   Download,
   ExternalLink,
+  FilePlus2,
   FileSpreadsheet,
   FolderOpen,
   HardDrive,
@@ -36,6 +37,7 @@ interface SpreadsheetImporterProps {
   onFileInputSelected: (file: File) => void;
   onFileDropped: (file: File, dataTransfer: DataTransfer) => void;
   onLoadSample: () => void;
+  onCreateNewXls: () => void;
   onExportXls: () => void;
   onClearSpreadsheet: () => void;
   onRequestFileAccess?: () => void;
@@ -68,6 +70,7 @@ export const SpreadsheetImporter: React.FC<SpreadsheetImporterProps> = ({
   onFileInputSelected,
   onFileDropped,
   onLoadSample,
+  onCreateNewXls,
   onExportXls,
   onClearSpreadsheet,
   onRequestFileAccess,
@@ -264,6 +267,16 @@ export const SpreadsheetImporter: React.FC<SpreadsheetImporterProps> = ({
               <button
                 type="button"
                 disabled={isLoading}
+                onClick={onCreateNewXls}
+                className="inline-flex items-center justify-center gap-2 px-4 py-2.5 text-sm font-semibold text-slate-800 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors cursor-pointer disabled:opacity-60 whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700"
+              >
+                <FilePlus2 className="w-4 h-4 text-blue-700" aria-hidden="true" />
+                Criar arquivo .xls
+              </button>
+
+              <button
+                type="button"
+                disabled={isLoading}
                 onClick={onOpenFileClick}
                 className="inline-flex items-center justify-center gap-2 px-5 py-2.5 text-sm font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-lg transition-colors cursor-pointer disabled:opacity-60 whitespace-nowrap shrink-0 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-blue-700"
               >
@@ -343,6 +356,15 @@ export const SpreadsheetImporter: React.FC<SpreadsheetImporterProps> = ({
                 {accessActionLabel}
               </button>
             )}
+
+            <button
+              type="button"
+              onClick={onCreateNewXls}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-lg transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            >
+              <FilePlus2 className="w-3.5 h-3.5 text-blue-700" aria-hidden="true" />
+              Criar arquivo .xls
+            </button>
 
             <button
               type="button"

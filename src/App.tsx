@@ -37,6 +37,7 @@ import {
   buildSampleCatalog,
   buildSampleExams,
   buildWorkbookBytes,
+  createNewWorkbookBytes,
   DEFAULT_HEADERS,
   DEFAULT_PRINT_CONFIG,
   exportExamsToXls,
@@ -751,6 +752,58 @@ export default function App() {
     }
   };
 
+  const handleCreateNewXls = useCallback(async () => {
+    const defaultName = 'controle_provas.xls';
+    const bytes = createNewWorkbookBytes(defaultName);
+    const outcome = await trySaveAsWithFileSystemPicker(defaultName, bytes);
+
+    if (outcome.status === 'cancelled') {
+      return;
+    }
+
+    const shouldLoadIntoApp = !fileName || isSampleRef.current;
+
+    if (outcome.status === 'saved') {
+      if (shouldLoadIntoApp) {
+        let createdFile: File;
+        try {
+          createdFile = await outcome.handle.getFile();
+        } catch {
+          createdFile = new File([new Uint8Array(bytes)], outcome.handle.name, {
+            type: 'application/vnd.ms-excel',
+          });
+        }
+        await loadParsedFile(createdFile, outcome.handle);
+      }
+      const msg = `Arquivo "${outcome.handle.name}" criado com as abas Provas, Disciplinas, Tipos e Imprimir.`;
+      setReminderSentToast(msg);
+      window.setTimeout(() => {
+        setReminderSentToast((prev) => (prev === msg ? null : prev));
+      }, 6000);
+      return;
+    }
+
+    if (outcome.blockedByIframe) {
+      iframeBlockedRef.current = true;
+    }
+    triggerBrowserDownload(bytes, defaultName);
+
+    if (shouldLoadIntoApp) {
+      const createdFile = new File([new Uint8Array(bytes)], defaultName, {
+        type: 'application/vnd.ms-excel',
+      });
+      await loadParsedFile(createdFile, null, {
+        blockedByIframe: outcome.blockedByIframe || iframeBlockedRef.current,
+      });
+    }
+
+    const msg = `Arquivo "${defaultName}" criado e baixado com as abas Provas, Disciplinas, Tipos e Imprimir.`;
+    setReminderSentToast(msg);
+    window.setTimeout(() => {
+      setReminderSentToast((prev) => (prev === msg ? null : prev));
+    }, 6000);
+  }, [fileName, loadParsedFile]);
+
   const handleSaveExam = async (values: ExamFormValues, existingExamId?: string) => {
     let nextExams: ExamRecord[];
     let nextFileName = fileName;
@@ -1193,6 +1246,7 @@ export default function App() {
           onFileInputSelected={handleFileInputSelected}
           onFileDropped={handleFileDropped}
           onLoadSample={handleLoadSample}
+          onCreateNewXls={handleCreateNewXls}
           onExportXls={handleExportXls}
           onClearSpreadsheet={handleClearSpreadsheet}
           onRequestFileAccess={handleRequestFileAccess}

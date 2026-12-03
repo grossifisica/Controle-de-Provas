@@ -410,8 +410,7 @@ export function parseImprimirSheet(workbook: XLSX.WorkBook): PrintConfig {
     return {...DEFAULT_PRINT_CONFIG};
   }
 
-  const startIndex =
-    nonEmptyRows.length >= 2 && isImprimirHeaderRow(nonEmptyRows[0]) ? 1 : 0;
+  const startIndex = isImprimirHeaderRow(nonEmptyRows[0]) ? 1 : 0;
   const dataRows = nonEmptyRows.slice(startIndex);
   if (dataRows.length === 0) {
     return {...DEFAULT_PRINT_CONFIG};
@@ -847,6 +846,45 @@ export function buildWorkbookBytes(
   }
 
   const bookType = getBookTypeFromFileName(options?.fileName);
+  const out = XLSX.write(wb, {bookType, type: 'array'});
+  return out instanceof Uint8Array ? out : new Uint8Array(out);
+}
+
+export function createNewWorkbookBytes(fileName = 'controle_provas.xls'): Uint8Array {
+  const wb = XLSX.utils.book_new();
+
+  const wsProvas = XLSX.utils.aoa_to_sheet([DEFAULT_HEADERS]);
+  wsProvas['!cols'] = [
+    {wch: 14},
+    {wch: 18},
+    {wch: 15},
+    {wch: 24},
+    {wch: 22},
+    {wch: 26},
+    {wch: 30},
+    {wch: 12},
+    {wch: 18},
+  ];
+
+  const wsDisciplinas = XLSX.utils.aoa_to_sheet([
+    ['Série / Sala', 'Disciplina', 'Professor responsável', 'Celular'],
+  ]);
+  wsDisciplinas['!cols'] = [{wch: 16}, {wch: 22}, {wch: 28}, {wch: 20}];
+
+  const wsTipos = XLSX.utils.aoa_to_sheet([['Tipo de prova', 'Sigla']]);
+  wsTipos['!cols'] = [{wch: 24}, {wch: 14}];
+
+  const wsImprimir = XLSX.utils.aoa_to_sheet([
+    ['Colégio', 'Trimestre', 'Observação'],
+  ]);
+  wsImprimir['!cols'] = [{wch: 32}, {wch: 20}, {wch: 42}];
+
+  XLSX.utils.book_append_sheet(wb, wsProvas, 'Provas');
+  XLSX.utils.book_append_sheet(wb, wsDisciplinas, 'Disciplinas');
+  XLSX.utils.book_append_sheet(wb, wsTipos, 'Tipos');
+  XLSX.utils.book_append_sheet(wb, wsImprimir, 'Imprimir');
+
+  const bookType = getBookTypeFromFileName(fileName);
   const out = XLSX.write(wb, {bookType, type: 'array'});
   return out instanceof Uint8Array ? out : new Uint8Array(out);
 }
