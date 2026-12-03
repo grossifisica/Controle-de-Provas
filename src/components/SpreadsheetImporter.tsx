@@ -219,14 +219,15 @@ export const SpreadsheetImporter: React.FC<SpreadsheetImporterProps> = ({
               <div className="flex items-center gap-2.5 text-slate-900">
                 <FolderOpen className="w-5 h-5 text-blue-700 shrink-0" aria-hidden="true" />
                 <h2 className="text-base sm:text-lg font-semibold tracking-tight">
-                  Abrir planilha local (.xls)
+                  Abrir planilha local (.xls) para continuar
                 </h2>
               </div>
               <p className="text-sm text-slate-600 leading-relaxed">
-                Indique uma planilha <span className="font-mono text-xs text-slate-800">.xls</span>{' '}
-                do seu computador. O aplicativo lê a aba{' '}
+                Para visualizar e gerenciar as provas, selecione sua planilha{' '}
+                <span className="font-mono text-xs text-slate-800">.xls</span> do computador ou crie
+                um novo arquivo. O aplicativo lê a aba{' '}
                 <span className="font-mono text-xs font-medium text-slate-900">provas</span> e
-                permite editar os registros com salvamento automático direto no arquivo.
+                salva as alterações diretamente no arquivo durante o uso.
               </p>
 
               <div className="pt-1 flex flex-wrap items-center gap-x-4 gap-y-2 text-xs text-slate-500">
